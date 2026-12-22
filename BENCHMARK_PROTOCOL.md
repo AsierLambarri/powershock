@@ -21,6 +21,24 @@ This protocol produces clean, comparable measurements across **30%**, **65%**, a
 
 ---
 
+## Step 0 — Calibrate Monitor Self-Overhead (Observer Effect)
+
+Before (or alongside) the 30-minute runs, measure how much power `powermon.py` itself draws on your machine (polling rate + `/proc` scan + `turbostat` + live terminal redraws). Leave the laptop **idle on battery** (untouched, same 30% brightness):
+
+```bash
+# Quick (~7 min) or full (~17 min, omit --quick) ABBA self-calibration
+sudo python3 ~/powershock/tools/calibrate.py --quick
+```
+
+This writes `~/powershock/logs/<timestamp>_calibration/calibration.json` + `calibration.md`, giving:
+- Exact **mJ/sample** and constant resident overhead ($P_{\text{const}} + E_{\text{sample}} \cdot f$),
+- Exact **mW cost** of live terminal printing (`full_tty` vs `--quiet`), `--no-procs`, `--no-turbostat`, and `--minimal`,
+- Bias-correction parameters for `analyze.py --calibration`.
+
+*(Tip: Passing `--quiet` to `powermon.py` during your 30-minute runs avoids waking Konsole/KWin/PSR every 2 seconds.)*
+
+---
+
 ## Running the 3 Baseline Tests
 
 Run each test with `sudo` so `powermon.py` captures **Intel RAPL domain watts**, **`turbostat` Package C-states (`PC2–PC10`)**, **`i915` Panel Self Refresh (PSR)**, and **`lspci` ASPM link states**:
@@ -31,6 +49,7 @@ sudo python3 ~/powershock/tools/powermon.py \
   --label baseline-yt-30pct \
   --duration 30m \
   --interval 2 \
+  --quiet \
   --notes "Stock Fedora 45, 30% brightness, 1080p60 YouTube (codec: ...)"
 ```
 
@@ -40,6 +59,7 @@ sudo python3 ~/powershock/tools/powermon.py \
   --label baseline-yt-65pct \
   --duration 30m \
   --interval 2 \
+  --quiet \
   --notes "Stock Fedora 45, 65% brightness, 1080p60 YouTube (codec: ...)"
 ```
 
@@ -49,6 +69,7 @@ sudo python3 ~/powershock/tools/powermon.py \
   --label baseline-yt-100pct \
   --duration 30m \
   --interval 2 \
+  --quiet \
   --notes "Stock Fedora 45, 100% brightness, 1080p60 YouTube (codec: ...)"
 ```
 
@@ -76,11 +97,14 @@ Each run writes a self-contained timestamped directory under `~/powershock/logs/
 Compare all three runs side-by-side (also computes the exact **display backlight Watt slope** from `Rest-of-System W` across brightness levels!):
 
 ```bash
-python3 ~/powershock/tools/analyze.py ~/powershock/logs/*baseline-yt-*
+python3 ~/powershock/tools/analyze.py ~/powershock/logs/*baseline-yt-* \
+  --calibration ~/powershock/logs/*_calibration/calibration.json
 ```
 
 Export a Markdown comparison report:
 
 ```bash
-python3 ~/powershock/tools/analyze.py ~/powershock/logs/*baseline-yt-* --markdown > ~/powershock/BASELINE_RESULTS.md
+python3 ~/powershock/tools/analyze.py ~/powershock/logs/*baseline-yt-* \
+  --calibration ~/powershock/logs/*_calibration/calibration.json \
+  --markdown > ~/powershock/BASELINE_RESULTS.md
 ```

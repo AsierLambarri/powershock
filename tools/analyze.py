@@ -4,6 +4,7 @@ powershock / analyze.py — Inspect and compare powermon.py telemetry runs.
 
 Usage:
   python3 tools/analyze.py logs/20261222_*_baseline-yt-*
+  python3 tools/analyze.py logs/runA logs/runB --calibration logs/*_calibration/calibration.json
   python3 tools/analyze.py logs/runA logs/runB --markdown > BASELINE_RESULTS.md
 """
 
@@ -50,7 +51,64 @@ def linear_fit(xs: list[float], ys: list[float]) -> tuple[float, float] | None:
     return slope, intercept
 
 
-def render_comparison(runs: list[tuple[dict[str, Any], dict[str, Any]]]) -> str:
+def estimate_monitor_overhead_w(
+    summary: dict[str, Any], cal: dict[str, Any] | None
+) -> tuple[float | None, str]:
+    """Estimate powermon.py self-overhead (W) for a run using calibration.json."""
+    if not cal:
+        return None, ""
+    model = cal.get("overhead_model") or {}
+    by_cond = model.get("by_condition_w") or {}
+    m = summary.get("meta") or {}
+    iv = float(m.get("interval_s") or 2.0)
+    col = m.get("collectors") or {
+        "quiet": False,
+        "procs": True,
+        "turbostat": True,
+        "irqs": True,
+        "pci_pm": True,
+        "minimal": False,
+    }
+
+    def pick_w(entry: dict[str, Any]) -> tuple[float | None, str]:
+        if entry.get("delta_bat_w") is not None:
+            return float(entry["delta_bat_w"]), "wall"
+        if entry.get("delta_rapl_pkg_w") is not None:
+            return float(entry["delta_rapl_pkg_w"]), "rapl"
+        return None, ""
+
+    # 1. Exact condition match (ablation or exact interval)
+    target_flags: list[str] = []
+    if col.get("minimal"):
+        target_flags = ["--minimal"]
+    else:
+        if col.get("quiet"):
+            target_flags.append("--quiet")
+        if not col.get("procs", True):
+            target_flags.append("--no-procs")
+        if not col.get("turbostat", True):
+            target_flags.append("--no-turbostat")
+
+    for name, entry in by_cond.items():
+        if abs(float(entry.get("interval_s", -1)) - iv) < 1e-6 and sorted(entry.get("flags", [])) == sorted(target_flags):
+            w, src = pick_w(entry)
+            if w is not None:
+                return w, f"{name}/{src}"
+
+    # 2. Fallback to frequency model P_const + E_sample / interval (for quiet full mode)
+    for key, src in (("freq_model_bat", "wall-fit"), ("freq_model_rapl", "rapl-fit")):
+        fm = model.get(key)
+        if fm and fm.get("slope") is not None and fm.get("intercept") is not None:
+            w = float(fm["intercept"]) + float(fm["slope"]) / iv
+            return round(w, 5), src
+
+    return None, ""
+
+
+def render_comparison(
+    runs: list[tuple[dict[str, Any], dict[str, Any]]],
+    cal: dict[str, Any] | None = None,
+) -> str:
     lines: list[str] = []
     lines.append("# powershock · Telemetry Run Comparison\n")
 
@@ -73,6 +131,30 @@ def render_comparison(runs: list[tuple[dict[str, Any], dict[str, Any]]]) -> str:
     row("**Battery Discharge Mean (W)**", lambda s, _: f"**{fmt(s['power_w']['battery_discharge']['mean'], 2)}**")
     row("Battery Discharge Median (W)", lambda s, _: fmt(s["power_w"]["battery_discharge"]["median"], 2))
     row("Battery Coulomb Avg (W)", lambda s, _: fmt(s["battery_accounting"]["coulomb_avg_w"], 2))
+    if cal:
+        def ov_str(s, _):
+            ov, src = estimate_monitor_overhead_w(s, cal)
+            return f"{ov * 1000.0:+.1f} mW ({src})" if ov is not None else "—"
+
+        def net_w_str(s, _):
+            raw = s["power_w"]["battery_discharge"]["mean"]
+            ov, _ = estimate_monitor_overhead_w(s, cal)
+            if raw is None or ov is None:
+                return "—"
+            return f"**{max(0.0, raw - max(0.0, ov)):.2f}**"
+
+        def net_h_str(s, _):
+            raw = s["power_w"]["battery_discharge"]["mean"]
+            ov, _ = estimate_monitor_overhead_w(s, cal)
+            full_wh = s["battery_accounting"].get("full_capacity_wh") or 99.1
+            if raw is None or ov is None:
+                return "—"
+            net = max(0.05, raw - max(0.0, ov))
+            return f"**{full_wh / net:.2f} h**"
+
+        row("Est. Monitor Overhead", ov_str)
+        row("**Bias-Corrected Net Power (W)**", net_w_str)
+        row("**Bias-Corrected Runtime (99.1 Wh)**", net_h_str)
     row("**Projected Runtime (99.1 Wh)**", lambda s, _: f"**{fmt(s['battery_accounting']['projected_hours_from_mean_w'], 2, ' h')}**")
     row("Projected Runtime (Coulomb)", lambda s, _: fmt(s["battery_accounting"]["projected_hours_from_coulomb_w"], 2, " h"))
     row("RAPL Package Mean (W)", lambda s, _: fmt(s["power_w"]["rapl_package"]["mean"], 2))
@@ -161,8 +243,19 @@ def render_comparison(runs: list[tuple[dict[str, Any], dict[str, Any]]]) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Analyze and compare powershock powermon runs.")
     parser.add_argument("runs", nargs="+", help="One or more run directories (or summary.json files)")
+    parser.add_argument("--calibration", default=None, help="Optional calibration.json from tools/calibrate.py to subtract monitor overhead")
     parser.add_argument("--markdown", action="store_true", help="Output Markdown (default is already clean Markdown)")
     args = parser.parse_args()
+
+    cal_data: dict[str, Any] | None = None
+    if args.calibration:
+        cp = Path(args.calibration).expanduser()
+        if cp.is_dir():
+            cp = cp / "calibration.json"
+        if not cp.exists():
+            print(f"Error: calibration file not found: {cp}", file=sys.stderr)
+            return 1
+        cal_data = json.loads(cp.read_text(encoding="utf-8"))
 
     loaded: list[tuple[dict[str, Any], dict[str, Any]]] = []
     for raw in args.runs:
@@ -173,8 +266,7 @@ def main() -> int:
             print(f"Error loading {p}: {exc}", file=sys.stderr)
             return 1
 
-    # Sort by mean backlight % if labels look like brightness sweeps, otherwise preserve CLI order
-    print(render_comparison(loaded))
+    print(render_comparison(loaded, cal=cal_data))
     return 0
 
 

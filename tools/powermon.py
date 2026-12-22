@@ -1514,11 +1514,33 @@ def main() -> int:
     parser.add_argument("--interval", type=float, default=2.0, help="Sampling interval in seconds (default: 2.0)")
     parser.add_argument("--outdir", default=None, help="Parent log directory (default: ~/powershock/logs)")
     parser.add_argument("--notes", default="", help="Free-form notes (video URL/codec, browser, etc.)")
-    parser.add_argument("--quiet", action="store_true", help="Suppress per-sample terminal status line")
+    parser.add_argument("--quiet", action="store_true", help="Suppress per-sample terminal status line (recommended on battery to avoid terminal redraws breaking PSR)")
+    parser.add_argument("--no-procs", action="store_true", help="Skip per-PID /proc CPU & wakeup scanning (reduces monitor overhead)")
+    parser.add_argument("--no-turbostat", action="store_true", help="Skip background turbostat process")
+    parser.add_argument("--no-irqs", action="store_true", help="Skip /proc/interrupts scanning")
+    parser.add_argument("--no-pci-pm", action="store_true", help="Skip per-sample PCIe/USB runtime PM scanning")
+    parser.add_argument("--no-snapshots", action="store_true", help="Skip heavy start/end system snapshots (used by calibrate.py to measure pure steady-state overhead)")
+    parser.add_argument("--minimal", action="store_true", help="Ultra-light mode: implies --quiet --no-procs --no-turbostat --no-irqs --no-pci-pm")
     args = parser.parse_args()
 
-    if args.interval < 0.5:
-        print("Error: --interval must be >= 0.5s to avoid measurement overhead.", file=sys.stderr)
+    if args.minimal:
+        args.quiet = True
+        args.no_procs = True
+        args.no_turbostat = True
+        args.no_irqs = True
+        args.no_pci_pm = True
+
+    collectors_cfg = {
+        "quiet": bool(args.quiet),
+        "procs": not args.no_procs,
+        "turbostat": not args.no_turbostat,
+        "irqs": not args.no_irqs,
+        "pci_pm": not args.no_pci_pm,
+        "minimal": bool(args.minimal),
+    }
+
+    if args.interval < 0.2:
+        print("Error: --interval must be >= 0.2s.", file=sys.stderr)
         return 2
 
     duration_s = 0.0 if args.duration.strip() == "0" else parse_duration(args.duration)
@@ -1571,10 +1593,20 @@ def main() -> int:
 
     # Start snapshot
     started_iso = dt.datetime.now().astimezone().isoformat()
-    snap_start = capture_snapshot(
-        bat_path, ac_path, drm_name, drm_path, bl_path, clusters, rapl_domains, net_ifaces
-    )
-    (run_dir / "snapshot_start.json").write_text(json.dumps(snap_start, indent=2) + "\n", encoding="utf-8")
+    if args.no_snapshots:
+        snap_start = {
+            "timestamp_iso": started_iso,
+            "is_root": os.geteuid() == 0,
+            "power_profile": {"tuned_active_profile": read_text("/etc/tuned/active_profile")},
+            "cpu": {"no_turbo": read_int("/sys/devices/system/cpu/intel_pstate/no_turbo")},
+            "display_gpu": {},
+            "battery": {},
+        }
+    else:
+        snap_start = capture_snapshot(
+            bat_path, ac_path, drm_name, drm_path, bl_path, clusters, rapl_domains, net_ifaces
+        )
+        (run_dir / "snapshot_start.json").write_text(json.dumps(snap_start, indent=2) + "\n", encoding="utf-8")
 
     # Pre-flight banner
     ac_now = read_int(ac_path / "online") if ac_path else None
@@ -1590,11 +1622,15 @@ def main() -> int:
         print("WARNING    : AC adapter is PLUGGED IN! Unplug AC for true battery discharge measurements.")
     print("Press Ctrl+C at any time to stop cleanly and write the summary.\n")
 
-    # Start background turbostat reader if root
+    # Start background turbostat reader if root and enabled
     tstat = TurbostatReader(args.interval)
-    tstat_started = tstat.start()
-    if not tstat_started and not args.quiet:
-        print(f"[info] turbostat disabled: {tstat.error}\n")
+    if args.no_turbostat:
+        tstat.error = "disabled via --no-turbostat"
+        tstat_started = False
+    else:
+        tstat_started = tstat.start()
+        if not tstat_started and not args.quiet:
+            print(f"[info] turbostat disabled: {tstat.error}\n")
 
     # Graceful shutdown flag
     stop_event = threading.Event()
@@ -1621,12 +1657,16 @@ def main() -> int:
     prev_psr = read_i915_psr(drm_idx)
     prev_disk = read_diskstats(nvme_disks)
     prev_net = read_net_dev(net_ifaces)
-    prev_irqs = read_interrupts()
-    prev_procs = read_process_counters()
-    prev_pci_act = {
-        w["role"]: read_int(Path(w["path"]) / "power/runtime_active_time")
-        for w in watched_pci
-    }
+    prev_irqs = {} if args.no_irqs else read_interrupts()
+    prev_procs = {} if args.no_procs else read_process_counters()
+    prev_pci_act = (
+        {}
+        if args.no_pci_pm
+        else {
+            w["role"]: read_int(Path(w["path"]) / "power/runtime_active_time")
+            for w in watched_pci
+        }
+    )
 
     samples: list[dict[str, Any]] = []
     proc_cpu_totals: dict[str, float] = defaultdict(float)
@@ -1878,84 +1918,92 @@ def main() -> int:
                 audio_info = read_audio_status()
 
                 # 12. PCIe & USB Runtime PM
-                pci_act_cnt = pci_susp_cnt = 0
-                for pdev in Path("/sys/bus/pci/devices").glob("*"):
-                    st = read_text(pdev / "power/runtime_status")
-                    if st == "active":
-                        pci_act_cnt += 1
-                    elif st == "suspended":
-                        pci_susp_cnt += 1
-                usb_act_cnt = usb_susp_cnt = 0
-                for udev in Path("/sys/bus/usb/devices").glob("[0-9]*-[0-9]*"):
-                    if not (udev / "product").exists():
-                        continue
-                    st = read_text(udev / "power/runtime_status")
-                    if st == "active":
-                        usb_act_cnt += 1
-                    elif st == "suspended":
-                        usb_susp_cnt += 1
-
+                pci_act_cnt = pci_susp_cnt = None
+                usb_act_cnt = usb_susp_cnt = None
                 watched_pm: dict[str, dict[str, Any]] = {}
-                for w in watched_pci:
-                    p = Path(w["path"])
-                    cur_act_ms = read_int(p / "power/runtime_active_time")
-                    prev_act_ms = prev_pci_act.get(w["role"])
-                    act_pct = None
-                    if cur_act_ms is not None and prev_act_ms is not None:
-                        d_act = max(0, cur_act_ms - prev_act_ms)
-                        act_pct = round(min(100.0, (d_act / (dt_s * 1000.0)) * 100.0), 1)
-                    prev_pci_act[w["role"]] = cur_act_ms
-                    watched_pm[w["role"]] = {
-                        "bdf": w["bdf"],
-                        "driver": w["driver"],
-                        "control": read_text(p / "power/control"),
-                        "status": read_text(p / "power/runtime_status"),
-                        "active_pct": act_pct,
-                    }
+                if not args.no_pci_pm:
+                    pci_act_cnt = pci_susp_cnt = 0
+                    for pdev in Path("/sys/bus/pci/devices").glob("*"):
+                        st = read_text(pdev / "power/runtime_status")
+                        if st == "active":
+                            pci_act_cnt += 1
+                        elif st == "suspended":
+                            pci_susp_cnt += 1
+                    usb_act_cnt = usb_susp_cnt = 0
+                    for udev in Path("/sys/bus/usb/devices").glob("[0-9]*-[0-9]*"):
+                        if not (udev / "product").exists():
+                            continue
+                        st = read_text(udev / "power/runtime_status")
+                        if st == "active":
+                            usb_act_cnt += 1
+                        elif st == "suspended":
+                            usb_susp_cnt += 1
+
+                    for w in watched_pci:
+                        p = Path(w["path"])
+                        cur_act_ms = read_int(p / "power/runtime_active_time")
+                        prev_act_ms = prev_pci_act.get(w["role"])
+                        act_pct = None
+                        if cur_act_ms is not None and prev_act_ms is not None:
+                            d_act = max(0, cur_act_ms - prev_act_ms)
+                            act_pct = round(min(100.0, (d_act / (dt_s * 1000.0)) * 100.0), 1)
+                        prev_pci_act[w["role"]] = cur_act_ms
+                        watched_pm[w["role"]] = {
+                            "bdf": w["bdf"],
+                            "driver": w["driver"],
+                            "control": read_text(p / "power/control"),
+                            "status": read_text(p / "power/runtime_status"),
+                            "active_pct": act_pct,
+                        }
 
                 # 13. Top processes & IRQs (tag self clearly)
-                my_pid = os.getpid()
-                cur_procs = read_process_counters()
-                comm_cpu_interval: dict[str, float] = defaultdict(float)
-                comm_wake_interval: dict[str, int] = defaultdict(int)
-                for pid, (comm, jiff, v_ctxt) in cur_procs.items():
-                    prev_p = prev_procs.get(pid)
-                    if prev_p and prev_p[0] == comm:
-                        label_comm = "powermon (self)" if pid == my_pid else comm
-                        dj = max(0, jiff - prev_p[1])
-                        dw = max(0, v_ctxt - prev_p[2])
-                        if dj > 0:
-                            sec = dj / clk_tck
-                            comm_cpu_interval[label_comm] += sec
-                            proc_cpu_totals[label_comm] += sec
-                        if dw > 0:
-                            comm_wake_interval[label_comm] += dw
-                            proc_wakeup_totals[label_comm] += dw
-                prev_procs = cur_procs
+                top_procs_sample: list[dict[str, Any]] = []
+                top_wakes_sample: list[dict[str, Any]] = []
+                if not args.no_procs:
+                    my_pid = os.getpid()
+                    cur_procs = read_process_counters()
+                    comm_cpu_interval: dict[str, float] = defaultdict(float)
+                    comm_wake_interval: dict[str, int] = defaultdict(int)
+                    for pid, (comm, jiff, v_ctxt) in cur_procs.items():
+                        prev_p = prev_procs.get(pid)
+                        if prev_p and prev_p[0] == comm:
+                            label_comm = "powermon (self)" if pid == my_pid else comm
+                            dj = max(0, jiff - prev_p[1])
+                            dw = max(0, v_ctxt - prev_p[2])
+                            if dj > 0:
+                                sec = dj / clk_tck
+                                comm_cpu_interval[label_comm] += sec
+                                proc_cpu_totals[label_comm] += sec
+                            if dw > 0:
+                                comm_wake_interval[label_comm] += dw
+                                proc_wakeup_totals[label_comm] += dw
+                    prev_procs = cur_procs
 
-                top_procs_sample = [
-                    {"comm": c, "cpu_pct": round((sec / dt_s) * 100.0, 2)}
-                    for c, sec in sorted(comm_cpu_interval.items(), key=lambda kv: kv[1], reverse=True)[:5]
-                ]
-                top_wakes_sample = [
-                    {"comm": c, "wakeups_per_s": round(cnt / dt_s, 1)}
-                    for c, cnt in sorted(comm_wake_interval.items(), key=lambda kv: kv[1], reverse=True)[:5]
-                ]
+                    top_procs_sample = [
+                        {"comm": c, "cpu_pct": round((sec / dt_s) * 100.0, 2)}
+                        for c, sec in sorted(comm_cpu_interval.items(), key=lambda kv: kv[1], reverse=True)[:5]
+                    ]
+                    top_wakes_sample = [
+                        {"comm": c, "wakeups_per_s": round(cnt / dt_s, 1)}
+                        for c, cnt in sorted(comm_wake_interval.items(), key=lambda kv: kv[1], reverse=True)[:5]
+                    ]
 
-                cur_irqs = read_interrupts()
-                irq_deltas: list[tuple[str, int]] = []
-                for label, cnt in cur_irqs.items():
-                    prev_c = prev_irqs.get(label)
-                    if prev_c is not None:
-                        d_cnt = max(0, cnt - prev_c)
-                        if d_cnt > 0:
-                            irq_deltas.append((label, d_cnt))
-                            irq_totals[label] += d_cnt
-                prev_irqs = cur_irqs
-                irq_deltas.sort(key=lambda kv: kv[1], reverse=True)
-                top_irqs_sample = [
-                    {"irq": lbl, "per_s": round(c / dt_s, 1)} for lbl, c in irq_deltas[:5]
-                ]
+                top_irqs_sample: list[dict[str, Any]] = []
+                if not args.no_irqs:
+                    cur_irqs = read_interrupts()
+                    irq_deltas: list[tuple[str, int]] = []
+                    for label, cnt in cur_irqs.items():
+                        prev_c = prev_irqs.get(label)
+                        if prev_c is not None:
+                            d_cnt = max(0, cnt - prev_c)
+                            if d_cnt > 0:
+                                irq_deltas.append((label, d_cnt))
+                                irq_totals[label] += d_cnt
+                    prev_irqs = cur_irqs
+                    irq_deltas.sort(key=lambda kv: kv[1], reverse=True)
+                    top_irqs_sample = [
+                        {"irq": lbl, "per_s": round(c / dt_s, 1)} for lbl, c in irq_deltas[:5]
+                    ]
 
                 sample = {
                     "sample": sample_idx,
@@ -2052,10 +2100,13 @@ def main() -> int:
         tstat.stop()
 
     # End snapshot & summary
-    snap_end = capture_snapshot(
-        bat_path, ac_path, drm_name, drm_path, bl_path, clusters, rapl_domains, net_ifaces
-    )
-    (run_dir / "snapshot_end.json").write_text(json.dumps(snap_end, indent=2) + "\n", encoding="utf-8")
+    if args.no_snapshots:
+        snap_end = {"timestamp_iso": dt.datetime.now().astimezone().isoformat(), "battery": {}}
+    else:
+        snap_end = capture_snapshot(
+            bat_path, ac_path, drm_name, drm_path, bl_path, clusters, rapl_domains, net_ifaces
+        )
+        (run_dir / "snapshot_end.json").write_text(json.dumps(snap_end, indent=2) + "\n", encoding="utf-8")
 
     meta = {
         "label": safe_label,
@@ -2065,6 +2116,7 @@ def main() -> int:
         "interval_s": args.interval,
         "target_duration_s": duration_s,
         "is_root": os.geteuid() == 0,
+        "collectors": collectors_cfg,
         "run_dir": str(run_dir),
     }
     summary = build_summary(

@@ -30,23 +30,33 @@ Pure Python 3 standard library (zero external packages, strictly read-only).
 
 Each run creates a timestamped folder under `logs/` containing `snapshot_start.json`, `snapshot_end.json`, `samples.jsonl`, `metrics.csv`, `summary.json`, and a human-readable `summary.md`.
 
+### `tools/calibrate.py` — Self-Bootstrapping Observer-Effect Calibrator
+Measures how much power, CPU, and display/PSR wakefulness `powermon.py` itself consumes by running interleaved (ABBA) rounds against zero-observer sleep anchors (`anchor_sleep`, `anchor_bat_10s`):
+- **Sampling-rate sweep** (`5s`, `2s`, `1s`, `0.5s`) fits $\Delta P(f) = P_{\text{const}} + E_{\text{sample}} \cdot f$ (exact mJ/sample + constant resident overhead + bootstrap 95% CIs).
+- **Collector ablation sweep** isolates the exact mW cost of live terminal printing vs. `--quiet` (Konsole redraws / PSR breaks), `--no-procs` (`/proc/<pid>` scanning), `--no-turbostat`, and `--minimal`.
+
 ### `tools/analyze.py` — Multi-Run Comparator & Backlight Curve Fitter
-Compares two or more runs side-by-side in Markdown and automatically fits a linear regression of **Total W** and **Rest-of-System W vs. Backlight %** to quantify your display's exact Watt-per-brightness curve.
+Compares two or more runs side-by-side in Markdown, fits the display's exact **Watt-per-brightness slope** (`W per +10%` and `0%→100%` swing), and optionally accepts `--calibration <calibration.json>` to subtract measured monitor overhead.
 
 ## Quickstart
 
 Run with `sudo` to unlock Intel RAPL watts, `turbostat` Package C-states, `i915` PSR status, and `lspci` ASPM details (running without `sudo` still works and gracefully logs all unprivileged `sysfs`/`procfs` metrics):
 
 ```bash
-# 30-minute baseline test at 30% brightness
+# 1. Calibrate monitor self-overhead first (idle desktop on battery, ~7 min quick mode)
+sudo python3 ~/powershock/tools/calibrate.py --quick
+
+# 2. 30-minute baseline test at 30% brightness (--quiet avoids terminal redraws)
 sudo python3 ~/powershock/tools/powermon.py \
   --label baseline-yt-30pct \
   --duration 30m \
   --interval 2 \
+  --quiet \
   --notes "Stock Fedora 45, 30% brightness, YouTube 1080p60"
 
-# Compare multiple runs side-by-side
-python3 ~/powershock/tools/analyze.py ~/powershock/logs/*baseline-yt-*
+# 3. Compare runs side-by-side (with optional observer-overhead correction)
+python3 ~/powershock/tools/analyze.py ~/powershock/logs/*baseline-yt-* \
+  --calibration ~/powershock/logs/*_calibration/calibration.json
 ```
 
 ## Documentation
@@ -63,7 +73,8 @@ powershock/
 ├── BENCHMARK_PROTOCOL.md     # Controlled brightness/workload test protocol
 ├── tools/
 │   ├── powermon.py           # Read-only continuous power telemetry logger
-│   └── analyze.py            # Multi-run comparator & backlight Watt curve fitter
+│   ├── calibrate.py          # Self-bootstrapping observer-effect calibrator
+│   └── analyze.py            # Multi-run comparator, backlight curve & bias correction
 └── logs/                     # Local telemetry outputs (gitignored)
 ```
 
@@ -73,7 +84,8 @@ powershock/
 
 - [x] Hardware & power-leak audit ([`POWER_NOTES.md`](POWER_NOTES.md))
 - [x] Continuous multi-source telemetry logger (`tools/powermon.py`)
-- [x] Multi-run analyzer & backlight curve estimator (`tools/analyze.py`)
+- [x] Self-bootstrapping observer-effect calibrator (`tools/calibrate.py`)
+- [x] Multi-run analyzer, backlight curve estimator & bias correction (`tools/analyze.py`)
 - [ ] Baseline measurements (3× 30 min YouTube @ 30% / 65% / 100% brightness)
 - [ ] Baseline report & Watt attribution breakdown
 - [ ] Modular, reversible tuning (`tuned` custom battery profile, `qc71_laptop` EC/TDP rules, PCIe/Wi-Fi PM, AC/battery Hz hooks)
