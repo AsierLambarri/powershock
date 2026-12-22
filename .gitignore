@@ -1,0 +1,11 @@
+# Raw telemetry logs (can be large; commit only curated summaries if desired)
+logs/*
+!logs/.gitkeep
+
+# Local overrides & Python bytecode
+*.local.conf
+__pycache__/
+*.py[cod]
+.venv/
+*.swp
+*~
