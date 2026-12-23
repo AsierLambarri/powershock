@@ -56,7 +56,8 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-# Reuse clean discovery/read helpers directly from powermon.py
+# Reuse clean discovery/read helpers directly from powermon.py without writing root-owned __pycache__
+sys.dont_write_bytecode = True
 TOOLS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS_DIR))
 import powermon as pm  # noqa: E402
@@ -483,6 +484,7 @@ def analyze_calibration(
 ) -> dict[str, Any]:
     # Build anchor time curves
     sleep_pkg_anchors = [(r["t_mid"], r["rapl_package_w"]) for r in records if r["name"] == "anchor_sleep" and r.get("rapl_package_w") is not None]
+    sleep_core_anchors = [(r["t_mid"], r["rapl_core_w"]) for r in records if r["name"] == "anchor_sleep" and r.get("rapl_core_w") is not None]
     sleep_cpu_anchors = [(r["t_mid"], r["cpu_busy_pct"]) for r in records if r["name"] == "anchor_sleep" and r.get("cpu_busy_pct") is not None]
     sleep_psr_anchors = [(r["t_mid"], r["psr_sleep_pct"]) for r in records if r["name"] == "anchor_sleep" and r.get("psr_sleep_pct") is not None]
     sleep_gt0_anchors = [(r["t_mid"], r["gt0_rc6_pct"]) for r in records if r["name"] == "anchor_sleep" and r.get("gt0_rc6_pct") is not None]
@@ -492,11 +494,13 @@ def analyze_calibration(
     for r in records:
         t = r["t_mid"]
         a_pkg = interpolate_anchor(sleep_pkg_anchors, t)
+        a_core = interpolate_anchor(sleep_core_anchors, t)
         a_cpu = interpolate_anchor(sleep_cpu_anchors, t)
         a_psr = interpolate_anchor(sleep_psr_anchors, t)
         a_gt0 = interpolate_anchor(sleep_gt0_anchors, t)
         a_bat = interpolate_anchor(bat_anchors, t)
         r["delta_rapl_pkg_w"] = round(r["rapl_package_w"] - a_pkg, 5) if (r.get("rapl_package_w") is not None and a_pkg is not None) else None
+        r["delta_rapl_core_w"] = round(r["rapl_core_w"] - a_core, 5) if (r.get("rapl_core_w") is not None and a_core is not None) else None
         r["delta_cpu_pct"] = round(r["cpu_busy_pct"] - a_cpu, 3) if (r.get("cpu_busy_pct") is not None and a_cpu is not None) else None
         r["delta_psr_pct"] = round(r["psr_sleep_pct"] - a_psr, 2) if (r.get("psr_sleep_pct") is not None and a_psr is not None) else None
         r["delta_gt0_rc6_pct"] = round(r["gt0_rc6_pct"] - a_gt0, 2) if (r.get("gt0_rc6_pct") is not None and a_gt0 is not None) else None
@@ -519,6 +523,8 @@ def analyze_calibration(
             "blocks": len(rows),
             "rapl_pkg_w": bootstrap_mean_ci([r["rapl_package_w"] for r in rows if r.get("rapl_package_w") is not None]),
             "delta_rapl_pkg_w": bootstrap_mean_ci([r["delta_rapl_pkg_w"] for r in rows if r.get("delta_rapl_pkg_w") is not None]),
+            "rapl_core_w": bootstrap_mean_ci([r["rapl_core_w"] for r in rows if r.get("rapl_core_w") is not None]),
+            "delta_rapl_core_w": bootstrap_mean_ci([r["delta_rapl_core_w"] for r in rows if r.get("delta_rapl_core_w") is not None]),
             "bat_discharge_w": bootstrap_mean_ci(all_bat_samples) if all_bat_samples else bootstrap_mean_ci([r["bat_discharge_w"] for r in rows if r.get("bat_discharge_w") is not None]),
             "delta_bat_w": bootstrap_mean_ci([r["delta_bat_w"] for r in rows if r.get("delta_bat_w") is not None]),
             "cpu_busy_pct": bootstrap_mean_ci([r["cpu_busy_pct"] for r in rows if r.get("cpu_busy_pct") is not None]),
@@ -542,6 +548,18 @@ def analyze_calibration(
         fit = bootstrap_ols(fx_rapl, fy_rapl)
         if fit:
             freq_models["rapl_pkg_active_vs_freq"] = {
+                **fit,
+                "energy_per_sample_mj": round(fit["slope"] * 1000.0, 2),
+                "const_overhead_mw": round(fit["intercept"] * 1000.0, 2),
+            }
+
+    # 1b) RAPL Core overhead vs frequency (lowest-noise CPU core signal!)
+    fx_core = [r["freq_hz"] for r in freq_rows if r.get("delta_rapl_core_w") is not None]
+    fy_core = [r["delta_rapl_core_w"] for r in freq_rows if r.get("delta_rapl_core_w") is not None]
+    if len(set(fx_core)) >= 2:
+        fit = bootstrap_ols(fx_core, fy_core)
+        if fit:
+            freq_models["rapl_core_active_vs_freq"] = {
                 **fit,
                 "energy_per_sample_mj": round(fit["slope"] * 1000.0, 2),
                 "const_overhead_mw": round(fit["intercept"] * 1000.0, 2),
@@ -645,7 +663,7 @@ def render_calibration_md(cal: dict[str, Any]) -> str:
         return f"{val:.3f} W"
 
     lines: list[str] = []
-    lines.append("# powershock · Self-Overhead Calibration Report\n")
+    lines.append(f"# powershock · Self-Overhead Calibration Report (`{m.get('label', 'calibration')}`)\n")
     lines.append(
         f"- **Started:** `{m['started_iso']}` | **Rounds:** `{m['rounds']}` × `{m['block_duration_s']}s` blocks (`{m['settle_s']}s` settle) | **Total:** `{m['elapsed_min']:.1f} min`"
     )
@@ -660,7 +678,7 @@ def render_calibration_md(cal: dict[str, Any]) -> str:
         lines.append("> **Note:** Run without `sudo` — Intel RAPL and `i915` PSR counters were unavailable. Re-run with `sudo` on battery for milliwatt-precision calibration.\n")
 
     lines.append("## Per-Mode Measured Overhead (Drift-Corrected vs. Zero-Observer Anchors)\n")
-    lines.append("| Condition | Rate (Hz) | RAPL Pkg (W) | **ΔRAPL Pkg** | Wall BAT (W) | **ΔWall BAT** | ΔCPU (%) | PSR Sleep (%) | gt0 RC6 (%) | PC8+10 (%) |")
+    lines.append("| Condition | Rate (Hz) | RAPL Pkg (W) | **ΔRAPL Core** | Wall BAT (W) | **ΔWall BAT** | ΔCPU (%) | PSR Sleep (%) | gt0 RC6 (%) | PC8+10 (%) |")
     lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
 
     ordered = sorted(
@@ -670,7 +688,7 @@ def render_calibration_md(cal: dict[str, Any]) -> str:
     for name, info in ordered:
         lines.append(
             f"| `{name}` | {info['freq_hz']:.2f} | {w_str(info['rapl_pkg_w']['mean'])} | "
-            f"**{mw(info['delta_rapl_pkg_w']['mean'])}** | {w_str(info['bat_discharge_w']['mean'])} | "
+            f"**{mw(info['delta_rapl_core_w']['mean'])}** | {w_str(info['bat_discharge_w']['mean'])} | "
             f"**{mw(info['delta_bat_w']['mean'])}** | "
             f"{pm.fmt_num(info['delta_cpu_pct']['mean'], 2, '%')} | "
             f"{pm.fmt_num(info['psr_sleep_pct']['mean'], 1, '%')} | "
@@ -681,6 +699,12 @@ def render_calibration_md(cal: dict[str, Any]) -> str:
 
     lines.append("## Sampling-Rate Bootstrap Model ($\\Delta P(f) = P_{\\text{const}} + E_{\\text{sample}} \\cdot f$)\n")
     if fm:
+        if "rapl_core_active_vs_freq" in fm:
+            f_rc = fm["rapl_core_active_vs_freq"]
+            lines.append(
+                f"- **RAPL Core model (cleanest CPU signal):** $E_{{\\text{{sample}}}} = \\mathbf{{{f_rc['energy_per_sample_mj']:.1f}\\text{{ mJ/sample}}}}$, "
+                f"$P_{{\\text{{const}}}} = \\mathbf{{{f_rc['const_overhead_mw']:+.1f}\\text{{ mW}}}}$, $R^2 = {f_rc['r2']:.3f}$"
+            )
         if "rapl_pkg_active_vs_freq" in fm:
             f_r = fm["rapl_pkg_active_vs_freq"]
             ci_s = f" (95% CI: `[{f_r['slope_ci95'][0]*1000:.1f}, {f_r['slope_ci95'][1]*1000:.1f}] mJ`)" if f_r.get("slope_ci95") else ""
@@ -733,12 +757,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Self-bootstrapping observer-effect calibrator for powershock/powermon.py."
     )
+    parser.add_argument("--label", default="calibration", help="Label suffix for the output directory (default: calibration)")
     parser.add_argument("--mode", choices=("all", "freq", "ablation"), default="all", help="Calibration suite to run (default: all)")
     parser.add_argument("--rounds", type=int, default=2, help="Number of ABBA interleaved rounds (default: 2)")
     parser.add_argument("--block-duration", default="45s", help="Duration of each test block (default: 45s)")
     parser.add_argument("--settle", type=float, default=5.0, help="Quiet settle gap in seconds between blocks (default: 5.0)")
+    parser.add_argument("--warmup", type=float, default=15.0, help="Initial quiet warmup seconds before Block 1 (default: 15.0)")
     parser.add_argument("--intervals", default="5,2,1,0.5", help="Comma-separated intervals in seconds for frequency sweep (default: 5,2,1,0.5)")
     parser.add_argument("--quick", action="store_true", help="Fast preset: --rounds 2 --block-duration 20s --settle 3")
+    parser.add_argument("--full", action="store_true", help="Full preset (default): --rounds 2 --block-duration 45s --settle 5")
     parser.add_argument("--outdir", default=None, help="Parent log directory (default: ~/powershock/logs)")
     parser.add_argument("--keep-subruns", action="store_true", help="Keep individual subrun directories under subruns/")
     args = parser.parse_args()
@@ -763,8 +790,9 @@ def main() -> int:
                 pass
         log_root = home_dir / "powershock" / "logs"
 
+    safe_label = re.sub(r"[^A-Za-z0-9._-]+", "-", args.label.strip()).strip("-") or "calibration"
     ts_slug = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-    cal_dir = log_root / f"{ts_slug}_calibration"
+    cal_dir = log_root / f"{ts_slug}_{safe_label}"
     subruns_dir = cal_dir / "subruns"
     cal_dir.mkdir(parents=True, exist_ok=True)
     subruns_dir.mkdir(parents=True, exist_ok=True)
@@ -804,6 +832,9 @@ def main() -> int:
     signal.signal(signal.SIGTERM, handle_sig)
 
     started_iso = dt.datetime.now().astimezone().isoformat()
+    if args.warmup > 0 and not stop_flag[0]:
+        print(f"Warming up / settling for {args.warmup:.0f}s before Block 1...", flush=True)
+        time.sleep(args.warmup)
     t_run_start = time.monotonic()
     records: list[dict[str, Any]] = []
 
@@ -849,6 +880,7 @@ def main() -> int:
 
     elapsed_min = round((time.monotonic() - t_run_start) / 60.0, 2)
     meta = {
+        "label": safe_label,
         "started_iso": started_iso,
         "ended_iso": dt.datetime.now().astimezone().isoformat(),
         "elapsed_min": elapsed_min,

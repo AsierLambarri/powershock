@@ -498,8 +498,11 @@ class TurbostatReader:
             if not line:
                 continue
             parts = line.split()
-            # Header lines contain non-numeric tokens like Busy%, Avg_MHz, PkgWatt
-            is_header = any(not re.fullmatch(r"[-+]?\d+(?:\.\d+)?|-", p) for p in parts)
+            # Header lines contain column names (anything other than numbers, '-', nan, inf)
+            is_header = any(
+                not re.fullmatch(r"[-+]?\d+(?:\.\d+)?|-|nan|inf|-inf", p, re.IGNORECASE)
+                for p in parts
+            )
             if is_header:
                 self.headers = parts
                 continue
@@ -507,7 +510,8 @@ class TurbostatReader:
                 continue
             parsed: dict[str, float] = {}
             for k, v in zip(self.headers, parts):
-                if v == "-":
+                vl = v.lower()
+                if vl in ("-", "nan", "inf", "-inf"):
                     continue
                 try:
                     parsed[k] = float(v)
@@ -689,35 +693,60 @@ def read_process_counters() -> dict[int, tuple[str, int, int]]:
     return out
 
 
+def find_i915_psr_path(card_index: str | None) -> Path | None:
+    candidates: list[Path] = []
+    if card_index is not None:
+        base = Path(f"/sys/kernel/debug/dri/{card_index}")
+        candidates.extend([
+            base / "i915_edp_psr_status",
+            base / "eDP-1/i915_psr_status",
+            base / "eDP-1/i915_edp_psr_status",
+            base / "i915_psr_status",
+        ])
+    for pat in (
+        "/sys/kernel/debug/dri/*/i915_edp_psr_status",
+        "/sys/kernel/debug/dri/*/eDP*/i915_psr_status",
+        "/sys/kernel/debug/dri/*/eDP*/i915_edp_psr_status",
+        "/sys/kernel/debug/dri/*/i915_psr_status",
+    ):
+        for match in sorted(glob.glob(pat)):
+            candidates.append(Path(match))
+    for p in candidates:
+        if p.exists():
+            return p
+    return None
+
+
 def read_i915_psr(card_index: str | None) -> dict[str, Any] | None:
-    if card_index is None:
+    p = find_i915_psr_path(card_index)
+    if p is None:
         return None
-    p = Path(f"/sys/kernel/debug/dri/{card_index}/i915_psr_status")
     txt = read_text(p)
     if not txt:
         return None
-    info: dict[str, Any] = {}
+    info: dict[str, Any] = {"debugfs_path": str(p)}
     for line in txt.splitlines():
         if ":" not in line:
             continue
         k, v = line.split(":", 1)
         k = k.strip()
         v = v.strip()
-        if k == "PSR mode":
+        if k == "Sink support":
+            info["sink_support"] = v
+        elif k == "PSR mode":
             info["psr_mode"] = v
         elif k == "Source PSR ctl":
             info["psr_ctl"] = v
         elif k == "Source PSR status":
             info["psr_status"] = v
         elif k == "Performance counter":
-            # Usually hex like 0x1a2b or decimal
             try:
                 info["perf_counter"] = int(v.split()[0], 0)
             except ValueError:
                 pass
         elif k == "PSR2 selective fetch":
             info["psr2_sel_fetch"] = v
-    return info if info else None
+    return info if len(info) > 1 else None
 
 
 def read_audio_status() -> dict[str, Any]:
@@ -960,6 +989,7 @@ CSV_COLUMNS = [
     "ts_pkg_w", "ts_cor_w", "ts_gfx_w", "ts_ram_w",
     "ts_cpu_c1_pct", "ts_cpu_c6_pct", "ts_cpu_c7_pct",
     "ts_pkg_pc2_pct", "ts_pkg_pc3_pct", "ts_pkg_pc6_pct", "ts_pkg_pc8_pct", "ts_pkg_pc10_pct",
+    "ts_cpu_lpi_pct", "ts_sys_lpi_pct", "ts_unc_mhz", "ts_sys_w",
     "cpu_total_pct", "cpu_user_pct", "cpu_sys_pct", "cpu_iowait_pct", "ctxt_per_s", "intr_per_s",
     "p_cores_busy_pct", "p_cores_mhz", "e_cores_busy_pct", "e_cores_mhz",
     "lp_e_cores_busy_pct", "lp_e_cores_mhz",
@@ -1034,7 +1064,11 @@ def flatten_for_csv(sample: dict[str, Any]) -> dict[str, Any]:
         "ts_pkg_pc3_pct": first_ts("Pkg%pc3"),
         "ts_pkg_pc6_pct": first_ts("Pkg%pc6"),
         "ts_pkg_pc8_pct": first_ts("Pkg%pc8"),
-        "ts_pkg_pc10_pct": first_ts("Pkg%pc10"),
+        "ts_pkg_pc10_pct": first_ts("Pk%pc10", "Pkg%pc10"),
+        "ts_cpu_lpi_pct": first_ts("CPU%LPI"),
+        "ts_sys_lpi_pct": first_ts("SYS%LPI"),
+        "ts_unc_mhz": first_ts("UncMHz"),
+        "ts_sys_w": first_ts("SysWatt"),
         "cpu_total_pct": cpu["total_pct"],
         "cpu_user_pct": cpu["user_pct"],
         "cpu_sys_pct": cpu["sys_pct"],
@@ -1169,18 +1203,24 @@ def build_summary(
     )
 
     # Turbostat series
-    def ts_series(key: str) -> list[float]:
-        return series(lambda s: (s["turbostat"] or {}).get(key))
+    def ts_series(*keys: str) -> list[float]:
+        def _get(s):
+            ts = s["turbostat"] or {}
+            for k in keys:
+                if k in ts:
+                    return ts[k]
+            return None
+        return series(_get)
 
     pc2 = ts_series("Pkg%pc2")
     pc3 = ts_series("Pkg%pc3")
     pc6 = ts_series("Pkg%pc6")
     pc8 = ts_series("Pkg%pc8")
-    pc10 = ts_series("Pkg%pc10")
+    pc10 = ts_series("Pk%pc10", "Pkg%pc10")
     pc8_plus_10 = [
-        ((s["turbostat"] or {}).get("Pkg%pc8", 0.0) + (s["turbostat"] or {}).get("Pkg%pc10", 0.0))
+        ((s["turbostat"] or {}).get("Pkg%pc8", 0.0) + (s["turbostat"] or {}).get("Pk%pc10", (s["turbostat"] or {}).get("Pkg%pc10", 0.0)))
         for s in samples
-        if s["turbostat"] and ("Pkg%pc8" in s["turbostat"] or "Pkg%pc10" in s["turbostat"])
+        if s["turbostat"] and any(k in s["turbostat"] for k in ("Pkg%pc8", "Pk%pc10", "Pkg%pc10"))
     ]
 
     # Top processes & IRQs aggregated over run
@@ -2074,8 +2114,8 @@ def main() -> int:
                     pkg_str = f"{pkg_for_rest:.2f}W" if pkg_for_rest is not None else "—"
                     rest_str = f"{rest_of_sys:.2f}W" if rest_of_sys is not None else "—"
                     pc810 = None
-                    if ts_data and ("Pkg%pc8" in ts_data or "Pkg%pc10" in ts_data):
-                        pc810 = ts_data.get("Pkg%pc8", 0.0) + ts_data.get("Pkg%pc10", 0.0)
+                    if ts_data and any(k in ts_data for k in ("Pkg%pc8", "Pk%pc10", "Pkg%pc10")):
+                        pc810 = ts_data.get("Pkg%pc8", 0.0) + ts_data.get("Pk%pc10", ts_data.get("Pkg%pc10", 0.0))
                     gt0_rc6 = (gpu_info.get("gt0") or {}).get("rc6_pct")
                     gt1_rc6 = (gpu_info.get("gt1") or {}).get("rc6_pct")
                     print(
