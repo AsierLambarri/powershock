@@ -1,5 +1,14 @@
 # Hardware Audit & Power Analysis Notes
 
+## Guiding Principle: Fix Leaks, Don't Cripple Performance
+
+The goal of `powershock` is **not** to choke the CPU (`no_turbo=1`), kill responsiveness, or degrade user experience with aggressive power-saver throttling. Instead, we aim to:
+1. **Eliminate genuine power leaks** where idle/unplugged hardware refuses to sleep (e.g., unplugged Ethernet/SD card controllers staying permanently active, PCIe ASPM disabled, Intel SoC blocked from `PC8`/`PC10`).
+2. **Use event-driven wake/sleep as designed** — unused ports/devices drop to low power when idle and wake immediately (~0 perceived latency) on plug-in or demand, returning to sleep once disconnected.
+3. **Prefer zero-downside efficiency wins** — Package C8/C10 deep sleep (microsecond wake to full 5.1 GHz turbo), hardware video decode (VA-API on `gt1` instead of CPU), and Panel Self Refresh (PSR) — keeping full performance and snappiness intact.
+
+---
+
 Target system audited on **2026-12-22** (no system power configs modified yet):
 - **Machine:** Slimbook Executive 14 (`Executive-14-UC2`, BIOS `N.1.17GOS11`, EC `1.20`)
 - **OS / Kernel:** Fedora Linux 45 (KDE Plasma 6.8.4 Wayland) · Linux `7.3.9-300.fc45.x86_64`
@@ -86,3 +95,19 @@ Do **not** blindly apply these until baseline runs confirm their real-world impa
    - USB webcam & internal hubs (`3-3`, `3-5`, `4-2`): `auto`, `suspended`.
    - NPU (`0000:00:0b.0`), Thunderbolt (`0000:00:0d.2`), xHCI (`0000:00:0d.0`, `0000:00:14.0`), I2C (`00:15.*`), MEI (`00:16.0`), SMBus (`00:1f.4`): all `auto`, `suspended`.
    - Bluetooth (`hci0`): soft-blocked.
+
+---
+
+## 4. Confirmed Findings from Calibration & `turbostat` (2026-12-23)
+
+Measured on battery at **30% brightness**, stock `tuned=balanced-battery` (`EC=2`, `no_turbo=0`), idle desktop (`0.14%` CPU busy):
+
+- **Total idle wall draw (`BAT0`):** **`9.11 W`** (~10.9 h sitting completely idle on 99.1 Wh).
+  - **CPU Cores (`CorWatt`):** `0.71–0.76 W` — healthy (`C3ACPI = 98.9%`, `CPU%c6 = 57%`, `c7 = 37%`).
+  - **Intel Arc iGPU (`GFXWatt`):** `0.0005 W` — healthy (`gt0 RC6 = 99.95%`, `gt1 RC6 = 100.0%`).
+  - **Intel SoC / Uncore (`Pkg − Cor − GFX`):** **`3.51 W`** — **PROVEN LEAK #1.** `turbostat` confirmed `Pkg%pc2 = 63.83%`, **`Pkg%pc3 = Pkg%pc6 = Pkg%pc8 = Pk%pc10 = 0.00%`**, `CPU%LPI = SYS%LPI = 0.00%`, and **`UncMHz = 1500 MHz`**.
+  - **Rest-of-System (`BAT0 − Pkg`):** **`4.88 W`** — 30% display backlight/panel + DDR5 (likely blocked from deep self-refresh by `PC2`) + un-suspended PCIe devices + fan + VR losses.
+- **Monitor self-overhead (`full_cal`, 45s blocks, ABBA interleaved):**
+  - `rapl_core_w` frequency fit: **`36.3 mJ/sample`**, $P_{\text{const}} = +1.3\text{ mW}$, $R^2 = 0.991$.
+  - At `--interval 2 --quiet`: **`+18.9 mW`** CPU core, **`+1.2 mW`** iGPU, **`~57 mW`** wall (~0.6% of total draw). At `--interval 5 --quiet`: `< 50 mW` (below noise floor).
+  - Component split at 2s (`rapl_core_w`): minimal floor `+10.5 mW`, `/proc/<pid>` scanner `+8.6 mW`, `turbostat` `+1.6 mW`.
