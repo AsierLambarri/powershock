@@ -2,7 +2,7 @@
 
 > Measure-first Linux power telemetry and battery-life tuning for modern Intel laptops — built on a **Slimbook Executive 14 (UC2 · Core Ultra 7 255H · 99.1 Wh)** running **Fedora KDE Plasma**.
 
-*(Companion repo to [`bioshock`](../bioshock): `bioshock` handles the portable user-space KDE Plasma 6 desktop; `powershock` handles hardware-level power telemetry, benchmarking, and reversible power optimization.)*
+*(Companion repo to [`bioshock`](../bioshock): `bioshock` handles the portable user-space KDE Plasma 6 desktop; `powershock` measures hardware-level power: telemetry and benchmarking. Findings and fixes live in [`deepidle`](../deepidle).)*
 
 ## Why
 
@@ -12,7 +12,7 @@ Modern H-series laptops pack massive batteries (99 Wh) and efficient 3nm silicon
 
 1. **Attribute every Watt** using a low-overhead, strictly read-only telemetry logger (`tools/powermon.py`) that separates total battery draw into **Intel RAPL Package** (`Core` + `iGPU` + `SoC`) vs. **Rest-of-System** (screen backlight, panel, RAM, NVMe, Wi-Fi, Ethernet/PCIe, fans).
 2. **Pinpoint real leaks** across Package C-states (`PC2–PC10`), Arrow Lake P/E/LP-E core clusters, `gt0`/`gt1` GPU & hardware video-decode sleep (`RC6`), Panel Self Refresh (`PSR`), PCIe runtime PM duty cycles, top processes, and hardware IRQs.
-3. **Apply only verified, reversible tweaks** — bridging Fedora's `tuned` profiles with `qc71_laptop` EC/TDP limits, PCIe ASPM/runtime PM, Wi-Fi power saving, and AC/battery refresh-rate switching.
+3. **Hand proven leaks over to fixes** — what the measurements prove becomes a fix in [`deepidle`](../deepidle) (sleep/idle fixes, `tuned` power modes). `powershock` itself changes nothing.
 
 ## Tools Included
 
@@ -61,7 +61,7 @@ python3 ~/powershock/tools/analyze.py ~/powershock/logs/*baseline-yt-* \
 
 ## Documentation
 
-- [`POWER_NOTES.md`](POWER_NOTES.md) — Hardware audit (Slimbook Executive 14 UC2 vs. LG Gram 13Z990, panel EDID, `tuned`/`qc71_laptop` EC state, VA-API codecs, suspected PCIe/Wi-Fi leaks).
+- Findings (hardware audit, sleep and idle investigation, glossary) moved to [`deepidle/docs/findings`](../deepidle/docs/findings).
 - [`BENCHMARK_PROTOCOL.md`](BENCHMARK_PROTOCOL.md) — Controlled 3×30-minute YouTube playback test protocol (30% / 65% / 100% brightness).
 
 ## Repository Layout
@@ -69,7 +69,6 @@ python3 ~/powershock/tools/analyze.py ~/powershock/logs/*baseline-yt-* \
 ```text
 powershock/
 ├── README.md
-├── POWER_NOTES.md            # Hardware audit & tuning hypotheses
 ├── BENCHMARK_PROTOCOL.md     # Controlled brightness/workload test protocol
 ├── tools/
 │   ├── powermon.py           # Read-only continuous power telemetry logger
@@ -78,15 +77,15 @@ powershock/
 └── logs/                     # Local telemetry outputs (gitignored)
 ```
 
-*(System tuning profiles & opt-in scripts will be added only after baseline runs are complete.)*
+*(Tuning profiles and fixes live in [`deepidle`](../deepidle), not here.)*
 
 ## Roadmap
 
-- [x] Hardware & power-leak audit ([`POWER_NOTES.md`](POWER_NOTES.md))
+- [x] Hardware & power-leak audit (now in [`deepidle`](../deepidle))
 - [x] Continuous multi-source telemetry logger (`tools/powermon.py`)
 - [x] Self-bootstrapping observer-effect calibrator (`tools/calibrate.py`)
 - [x] Multi-run analyzer, backlight curve estimator & bias correction (`tools/analyze.py`)
 - [ ] Baseline measurements (3× 30 min YouTube @ 30% / 65% / 100% brightness)
 - [ ] Baseline report & Watt attribution breakdown
-- [ ] Modular, reversible tuning (`tuned` custom battery profile, `qc71_laptop` EC/TDP rules, PCIe/Wi-Fi PM, AC/battery Hz hooks)
+- [x] Modular, reversible tuning → moved to [`deepidle`](../deepidle)
 - [ ] Post-tuning verification runs (identical protocol)
